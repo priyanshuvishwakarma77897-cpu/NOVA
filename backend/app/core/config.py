@@ -1,7 +1,8 @@
 
-
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,13 +11,14 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "Personal AI Assistant"
     APP_VERSION: str = "0.1.0"
-    ENVIRONMENT: str = "development"
-    DEBUG: bool = True
+
+    ENVIRONMENT: Literal["development", "testing", "production"] = "development"
+    DEBUG: bool = False
 
     API_V1_PREFIX: str = "/api/v1"
 
     # AI provider configuration
-    AI_PROVIDER: str = "groq"
+    AI_PROVIDER: Literal["groq", "gemini"] = "groq"
 
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.8-flash"
@@ -25,20 +27,27 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = "openai/gpt-oss-20b"
 
     # AI generation limits
-    AI_MAX_OUTPUT_TOKENS: int = 1024
+    AI_MAX_OUTPUT_TOKENS: int = Field(default=1024, ge=1)
 
     # Groq API quota limits
-    GROQ_RPM_LIMIT: int = 30
-    GROQ_RPD_LIMIT: int = 1000
-    GROQ_TPM_LIMIT: int = 8000
-    GROQ_TPD_LIMIT: int = 200000
+    GROQ_RPM_LIMIT: int = Field(default=30, ge=1)
+    GROQ_RPD_LIMIT: int = Field(default=1000, ge=1)
+    GROQ_TPM_LIMIT: int = Field(default=8000, ge=1)
+    GROQ_TPD_LIMIT: int = Field(default=200000, ge=1)
 
-    # Block AI requests at 90% of configured quota
-    AI_QUOTA_THRESHOLD: float = 0.90
+    AI_QUOTA_THRESHOLD: float = Field(default=0.90, gt=0, le=1)
 
-    DATABASE_URL: str = ""
-        # Authentication and session security
-    SESSION_TTL_HOURS: int = 12
+    # Database configuration
+    DATABASE_URL: str = Field(min_length=1)
+
+    # Authentication and session security
+    SESSION_TTL_HOURS: int = Field(default=12, ge=1, le=168)
+
+    @model_validator(mode="after")
+    def validate_security_settings(self):
+        if self.ENVIRONMENT == "production" and self.DEBUG:
+            raise ValueError("DEBUG must be disabled in production.")
+        return self
 
     model_config = SettingsConfigDict(
         env_file=".env",

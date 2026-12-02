@@ -10,10 +10,21 @@ from backend.app.services.ai.groq import (
 )
 
 
+def get_provider_model(provider: str) -> str:
+    """Return the configured model for a supported provider."""
+    normalized_provider = provider.lower().strip()
+    if normalized_provider == "groq":
+        return settings.GROQ_MODEL
+    if normalized_provider == "gemini":
+        return settings.GEMINI_MODEL
+    raise ValueError(f"Unsupported AI provider: {provider}")
+
+
 async def generate_response(prompt: str) -> dict:
     """Generate an AI response using the configured provider."""
 
-    provider = settings.AI_PROVIDER.lower()
+    provider = settings.AI_PROVIDER.lower().strip()
+    get_provider_model(provider)
 
     if provider == "groq":
         return await generate_groq_response(prompt)

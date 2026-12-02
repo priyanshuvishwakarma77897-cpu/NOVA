@@ -1,10 +1,20 @@
 
 import asyncio
+import logging
 import shutil
 import textwrap
 
 from backend.app.core.config import settings
-from backend.app.services.ai.orchestrator import generate_ai_response
+from backend.app.core.logging import initialize_logging
+from backend.app.services.ai.orchestrator import (
+    AIOrchestrationError,
+    generate_ai_response,
+)
+from backend.app.services.ai.provider import get_provider_model
+from backend.app.services.ai.usage_manager import QuotaExceededError
+
+
+logger = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────
@@ -79,8 +89,11 @@ def show_header():
     print()
     print(f"  {DIM}Provider   {RESET}{settings.AI_PROVIDER}")
 
-    if settings.AI_PROVIDER.lower() == "groq":
-        print(f"  {DIM}Model      {RESET}{settings.GROQ_MODEL}")
+    try:
+        active_model = get_provider_model(settings.AI_PROVIDER)
+    except ValueError:
+        active_model = "unconfigured"
+    print(f"  {DIM}Model      {RESET}{active_model}")
 
     print(f"  {DIM}Interface  {RESET}Terminal")
     print()
@@ -109,8 +122,10 @@ def show_error(message):
 # Conversation
 # ─────────────────────────────────────────────
 
-async def main():
+async def main() -> int:
+    initialize_logging(settings.LOG_LEVEL)
     show_header()
+    exit_code = 0
 
     while True:
         try:
@@ -146,14 +161,29 @@ async def main():
                 f"\n\n  {YELLOW}Session interrupted. "
                 f"Goodbye!{RESET}\n"
             )
-            break
+            return 130
+
+        except (AIOrchestrationError, QuotaExceededError) as exc:
+            show_error(str(exc))
 
         except Exception as exc:
-            show_error(str(exc))
+            logger.error(
+                "Unexpected CLI request failure (exception_type=%s)",
+                type(exc).__name__,
+                extra={
+                    "event": "cli.unexpected_error",
+                    "exception_type": type(exc).__name__,
+                },
+            )
+            show_error("The request could not be completed due to an internal error.")
+            exit_code = 1
+
+    return exit_code
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        raise SystemExit(asyncio.run(main()))
     except KeyboardInterrupt:
         print(f"\n\n  {DIM}NOVA session closed.{RESET}\n")
+        raise SystemExit(130) from None

@@ -1,5 +1,6 @@
 
 from google import genai
+from google.genai import types
 
 from backend.app.core.config import settings
 
@@ -11,13 +12,20 @@ async def generate_response(prompt: str) -> dict:
         raise RuntimeError("Gemini API key is not configured.")
 
     client = genai.Client(
-        api_key=settings.GEMINI_API_KEY
+        api_key=settings.GEMINI_API_KEY,
+        http_options=types.HttpOptions(
+            timeout=settings.GEMINI_TIMEOUT_SECONDS * 1000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
     ).aio
 
     try:
         response = await client.models.generate_content(
             model=settings.GEMINI_MODEL,
             contents=prompt,
+            config=types.GenerateContentConfig(
+                max_output_tokens=settings.AI_MAX_OUTPUT_TOKENS,
+            ),
         )
 
         if not response.text:
@@ -37,7 +45,10 @@ async def generate_response(prompt: str) -> dict:
         return {
             "content": response.text,
             "input_tokens": usage.prompt_token_count,
-            "output_tokens": usage.candidates_token_count,
+            "output_tokens": (
+                usage.candidates_token_count
+                + (getattr(usage, "thoughts_token_count", None) or 0)
+            ),
         }
 
     finally:

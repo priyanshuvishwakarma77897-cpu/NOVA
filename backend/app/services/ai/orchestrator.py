@@ -1,12 +1,16 @@
 
+import logging
+
 from backend.app.core.config import settings
-from backend.app.services.ai.provider import generate_response
+from backend.app.services.ai.provider import generate_response, get_provider_model
 from backend.app.services.ai.usage_manager import (
 
     reserve_quota,
     complete_reservation,
     mark_reservation_uncertain,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class AIOrchestrationError(Exception):
@@ -44,12 +48,14 @@ async def generate_ai_response(prompt: str) -> dict:
 
     provider = settings.AI_PROVIDER.lower().strip()
 
-    if provider != "groq":
-        raise ValueError(
-            f"Quota protection is not configured for: {provider}"
-        )
+    model = get_provider_model(provider)
 
-    model = settings.GROQ_MODEL
+    api_key = {
+        "groq": settings.GROQ_API_KEY,
+        "gemini": settings.GEMINI_API_KEY,
+    }[provider]
+    if not api_key or not api_key.strip():
+        raise RuntimeError("Configured AI provider credentials are missing.")
 
     estimated_input_tokens = estimate_input_tokens(prompt)
     reserved_output_tokens = settings.AI_MAX_OUTPUT_TOKENS
@@ -64,10 +70,41 @@ async def generate_ai_response(prompt: str) -> dict:
 
     try:
         result = await generate_response(prompt)
+        content = result["content"]
+        input_tokens = result["input_tokens"]
+        output_tokens = result["output_tokens"]
+
+        if not isinstance(content, str) or not content:
+            raise ValueError("Provider returned invalid content.")
+        if (
+            not isinstance(input_tokens, int)
+            or isinstance(input_tokens, bool)
+            or input_tokens < 0
+        ):
+            raise ValueError("Provider returned invalid input token usage.")
+        if (
+            not isinstance(output_tokens, int)
+            or isinstance(output_tokens, bool)
+            or output_tokens < 0
+        ):
+            raise ValueError("Provider returned invalid output token usage.")
 
     except Exception as exc:
-        # The provider may have processed the request.
-        # Preserve the reservation rather than releasing quota.
+        exception_type = type(exc).__name__
+        logger.error(
+            "AI provider request failed (provider=%s, reservation_id=%s, exception_type=%s)",
+            provider,
+            reservation_id,
+            exception_type,
+            extra={
+                "event": "ai.provider.failed",
+                "provider": provider,
+                "reservation_id": reservation_id,
+                "exception_type": exception_type,
+            },
+        )
+        # The provider may have processed the request, or returned incomplete
+        # usage. Preserve the full reservation rather than releasing quota.
         try:
             mark_reservation_uncertain(reservation_id)
         except Exception as reservation_error:
@@ -77,32 +114,11 @@ async def generate_ai_response(prompt: str) -> dict:
             ) from reservation_error
 
         raise AIOrchestrationError(
-            "AI provider request failed. "
+            "AI provider request failed or returned invalid usage. "
             "The quota reservation has been retained."
         ) from exc
 
     try:
-        content = result["content"]
-        input_tokens = result["input_tokens"]
-        output_tokens = result["output_tokens"]
-
-        if not isinstance(content, str) or not content:
-            raise ValueError("Provider returned invalid content.")
-
-        if (
-            not isinstance(input_tokens, int)
-            or isinstance(input_tokens, bool)
-            or input_tokens < 0
-        ):
-            raise ValueError("Provider returned invalid input token usage.")
-
-        if (
-            not isinstance(output_tokens, int)
-            or isinstance(output_tokens, bool)
-            or output_tokens < 0
-        ):
-            raise ValueError("Provider returned invalid output token usage.")
-
         complete_reservation(
             reservation_id=reservation_id,
             actual_input_tokens=input_tokens,

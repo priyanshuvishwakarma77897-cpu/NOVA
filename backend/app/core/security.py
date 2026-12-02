@@ -1,9 +1,14 @@
 
+import secrets
+
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
 
 
 password_hasher = PasswordHasher()
+# Keep nonexistent usernames on the same Argon2 verification path as real
+# accounts. The random plaintext is discarded and is never used as a secret.
+DUMMY_PASSWORD_HASH = password_hasher.hash(secrets.token_urlsafe(32))
 
 
 def hash_password(password: str) -> str:

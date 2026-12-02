@@ -1,42 +1,59 @@
 
+import logging
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
 from backend.app.database.connection import SessionLocal
 from backend.app.models.ai_quota_reservation import AIQuotaReservation
 from backend.app.models.ai_usage import AIUsage
+from backend.app.services.ai.provider import get_provider_model
 
 
 class QuotaExceededError(Exception):
     """Raised when an AI request would exceed a quota threshold."""
 
 
-def get_quota_limits() -> dict[str, int]:
-    """Return configured Groq quota limits."""
-
-    return {
-        "rpm": settings.GROQ_RPM_LIMIT,
-        "rpd": settings.GROQ_RPD_LIMIT,
-        "tpm": settings.GROQ_TPM_LIMIT,
-        "tpd": settings.GROQ_TPD_LIMIT,
-    }
+logger = logging.getLogger(__name__)
 
 
-def get_quota_thresholds() -> dict[str, int]:
+def get_quota_limits(provider: str = "groq") -> dict[str, int]:
+    """Return NOVA's configured quota caps for one supported provider."""
+    normalized_provider = provider.lower().strip()
+    if normalized_provider == "groq":
+        return {
+            "rpm": settings.GROQ_RPM_LIMIT,
+            "rpd": settings.GROQ_RPD_LIMIT,
+            "tpm": settings.GROQ_TPM_LIMIT,
+            "tpd": settings.GROQ_TPD_LIMIT,
+        }
+    if normalized_provider == "gemini":
+        return {
+            "rpm": settings.GEMINI_RPM_LIMIT,
+            "rpd": settings.GEMINI_RPD_LIMIT,
+            "tpm": settings.GEMINI_TPM_LIMIT,
+            "tpd": settings.GEMINI_TPD_LIMIT,
+        }
+    raise ValueError(f"Quota policy is not configured for provider: {provider}")
+
+
+def get_quota_thresholds(provider: str = "groq") -> dict[str, int]:
     """Calculate safety thresholds for configured quotas."""
 
     return {
         name: int(limit * settings.AI_QUOTA_THRESHOLD)
-        for name, limit in get_quota_limits().items()
+        for name, limit in get_quota_limits(provider).items()
     }
 
 
-def check_quota_limits(current_usage: dict[str, int]) -> dict:
+def check_quota_limits(
+    current_usage: dict[str, int], provider: str = "groq"
+) -> dict:
     """Check whether projected usage exceeds safety thresholds."""
 
-    thresholds = get_quota_thresholds()
+    thresholds = get_quota_thresholds(provider)
 
     exceeded = {
         name: current_usage.get(name, 0) >= threshold
@@ -66,6 +83,54 @@ def _get_reserved_tokens(reservation: AIQuotaReservation) -> int:
     )
 
 
+def get_local_quota_availability(
+    db: Session,
+    provider: str,
+    model: str,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Read whether current reservations remain below NOVA's quota thresholds.
+
+    This is an informational readiness snapshot. `reserve_quota` remains the
+    authoritative check for each request.
+    """
+    normalized_provider = provider.lower().strip()
+    if model != get_provider_model(normalized_provider):
+        raise ValueError(f"Unsupported {normalized_provider} model.")
+
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    minute_start = current_time - timedelta(minutes=1)
+    day_start = current_time - timedelta(hours=24)
+
+    # Match reservations against the same transaction lock used by quota
+    # creation and reconciliation, without changing any quota records.
+    db.execute(text("SELECT pg_advisory_xact_lock(782342)"))
+    reservations = db.scalars(
+        select(AIQuotaReservation).where(
+            AIQuotaReservation.provider == normalized_provider,
+            AIQuotaReservation.model == model,
+            AIQuotaReservation.created_at >= day_start,
+        )
+    ).all()
+    minute_reservations = [
+        item for item in reservations if item.created_at >= minute_start
+    ]
+    current_usage = {
+        "rpm": len(minute_reservations),
+        "rpd": len(reservations),
+        "tpm": sum(_get_reserved_tokens(item) for item in minute_reservations),
+        "tpd": sum(_get_reserved_tokens(item) for item in reservations),
+    }
+    return (
+        "available"
+        if check_quota_limits(current_usage, normalized_provider)["allowed"]
+        else "exhausted"
+    )
+
+
 def reserve_quota(
     provider: str,
     model: str,
@@ -75,20 +140,16 @@ def reserve_quota(
     """
     Reserve quota before sending a request to the AI provider.
 
-    Currently supports Groq only.
+    Supports all configured AI providers (Groq and Gemini).
     Uses PostgreSQL advisory locking to serialize reservations.
     Daily usage uses a rolling 24-hour window.
     """
 
     provider = provider.lower().strip()
 
-    if provider != "groq":
-        raise ValueError(
-            f"Quota policy is not configured for provider: {provider}"
-        )
-
-    if model != settings.GROQ_MODEL:
-        raise ValueError("Unsupported Groq model.")
+    expected_model = get_provider_model(provider)
+    if model != expected_model:
+        raise ValueError(f"Unsupported {provider} model.")
 
     if estimated_input_tokens < 0 or reserved_output_tokens < 1:
         raise ValueError("Invalid token reservation.")
@@ -140,7 +201,7 @@ def reserve_quota(
                 ),
             }
 
-            result = check_quota_limits(projected_usage)
+            result = check_quota_limits(projected_usage, provider)
 
             if not result["allowed"]:
                 raise QuotaExceededError(
@@ -153,6 +214,7 @@ def reserve_quota(
                 estimated_input_tokens=estimated_input_tokens,
                 reserved_output_tokens=reserved_output_tokens,
                 status="reserved",
+                created_at=now,
             )
 
             db.add(reservation)
@@ -175,8 +237,18 @@ def complete_reservation(
     within the same database transaction.
     """
 
-    if actual_input_tokens < 0 or actual_output_tokens < 0:
-        raise ValueError("Actual token counts cannot be negative.")
+    if any(
+        not isinstance(token_count, int)
+        or isinstance(token_count, bool)
+        or token_count < 0
+        for token_count in (actual_input_tokens, actual_output_tokens)
+    ):
+        raise ValueError("Actual token counts must be non-negative integers.")
+
+    input_overrun = 0
+    output_overrun = 0
+    reservation_provider = ""
+    reservation_model = ""
 
     with SessionLocal() as db:
         with db.begin():
@@ -196,6 +268,15 @@ def complete_reservation(
             if reservation.status != "reserved":
                 raise ValueError("Reservation is not pending.")
 
+            reservation_provider = reservation.provider
+            reservation_model = reservation.model
+            input_overrun = max(
+                0, actual_input_tokens - reservation.estimated_input_tokens
+            )
+            output_overrun = max(
+                0, actual_output_tokens - reservation.reserved_output_tokens
+            )
+
             reservation.actual_input_tokens = actual_input_tokens
             reservation.actual_output_tokens = actual_output_tokens
             reservation.status = "completed"
@@ -210,6 +291,18 @@ def complete_reservation(
             )
 
             db.add(usage_record)
+
+    if input_overrun or output_overrun:
+        logger.warning(
+            "AI token usage exceeded its reservation: provider=%s model=%s "
+            "reservation_id=%s input_overrun_tokens=%s "
+            "output_overrun_tokens=%s",
+            reservation_provider,
+            reservation_model,
+            reservation_id,
+            input_overrun,
+            output_overrun,
+        )
 
 
 def mark_reservation_uncertain(reservation_id: int) -> None:

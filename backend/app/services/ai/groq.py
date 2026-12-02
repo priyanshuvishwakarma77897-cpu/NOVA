@@ -13,6 +13,7 @@ async def generate_response(prompt: str) -> dict:
     async with AsyncGroq(
         api_key=settings.GROQ_API_KEY,
         max_retries=0,
+        timeout=settings.GROQ_TIMEOUT_SECONDS,
     ) as client:
         response = await client.chat.completions.create(
             model=settings.GROQ_MODEL,
@@ -25,7 +26,11 @@ async def generate_response(prompt: str) -> dict:
             max_completion_tokens=settings.AI_MAX_OUTPUT_TOKENS,
         )
 
-    content = response.choices[0].message.content
+    if not response.choices:
+        raise RuntimeError("Groq returned no completion choices.")
+
+    message = response.choices[0].message
+    content = message.content if message is not None else None
 
     if not content:
         raise RuntimeError("Groq returned an empty response.")

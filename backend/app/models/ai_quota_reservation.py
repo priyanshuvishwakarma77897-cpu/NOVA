@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String, func
+from sqlalchemy import CheckConstraint, DateTime, Index, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.database.base import Base
@@ -56,4 +56,24 @@ class AIQuotaReservation(Base):
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "estimated_input_tokens >= 0 "
+            "AND reserved_output_tokens > 0 "
+            "AND (actual_input_tokens IS NULL OR actual_input_tokens >= 0) "
+            "AND (actual_output_tokens IS NULL OR actual_output_tokens >= 0)",
+            name="ck_ai_quota_reservations_token_counts_valid",
+        ),
+        CheckConstraint(
+            "status IN ('reserved', 'completed', 'failed_uncertain')",
+            name="ck_ai_quota_reservations_status_valid",
+        ),
+        Index(
+            "ix_ai_quota_reservations_provider_model_created_at",
+            "provider",
+            "model",
+            "created_at",
+        ),
     )
